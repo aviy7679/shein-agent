@@ -17,6 +17,7 @@ import argparse
 import email
 import imaplib
 import io
+import json
 import logging
 import os
 import re
@@ -123,46 +124,112 @@ def clean_image(img: Image.Image, seg: Segmenter):
 
 # ---------------------------------------------------------------- SHEIN fetching
 LINK_RE = re.compile(r"https?://[^\s<>\"']*shein[^\s<>\"']*", re.I)
-IMG_RE = re.compile(
-    r"(?:https?:)?//img\.ltwebstatic\.com/images3_[a-z]+/[^\"'\s\\)]+?\.(?:jpg|jpeg|png|webp)",
-    re.I,
-)
+GOODS_ID_RE = re.compile(r"-p-(\d+)", re.I)
 SIZE_SUFFIX_RE = re.compile(r"(_thumbnail)?_\d+x\d*(?=\.(?:jpg|jpeg|png|webp)$)", re.I)
+ALT_HOSTS = ["us.shein.com", "www.shein.com"]   # tried if the original link fails
+MIN_SIDE = 300                                     # smaller images are icons/logos
 
 
-def extract_image_urls(html: str):
-    html = html.replace("\\/", "/").replace("\\u002F", "/")
-    found = []
-    for m in IMG_RE.findall(html):
-        u = m if m.startswith("http") else "https:" + m
-        u = SIZE_SUFFIX_RE.sub("", u)
-        if u not in found:
-            found.append(u)
-    # product gallery images live under images3_pi; prefer them
-    main = [u for u in found if "/images3_pi/" in u]
-    return main or found
+class ProductNotFound(Exception):
+    pass
+
+
+def goods_id(url):
+    m = GOODS_ID_RE.search(url or "")
+    return m.group(1) if m else None
+
+
+def normalize(u):
+    u = u.strip().split("?")[0]
+    if u.startswith("//"):
+        u = "https:" + u
+    return SIZE_SUFFIX_RE.sub("", u)
+
+
+def gallery_images(page):
+    """Collect images ONLY from places that describe this product:
+    structured product data, og:image and the product gallery."""
+    urls = []
+
+    def add(u):
+        if not isinstance(u, str):
+            return
+        for part in re.split(r"[\s,]+", u):          # handles srcset too
+            if part.startswith(("http", "//")) and re.search(r"\.(jpe?g|png|webp)", part, re.I):
+                n = normalize(part)
+                if n not in urls:
+                    urls.append(n)
+
+    for txt in page.eval_on_selector_all(
+        'script[type="application/ld+json"]', "els => els.map(e => e.textContent)"
+    ):
+        try:
+            data = json.loads(txt)
+        except Exception:
+            continue
+        for d in data if isinstance(data, list) else [data]:
+            if isinstance(d, dict) and d.get("@type") == "Product":
+                imgs = d.get("image") or []
+                for i in imgs if isinstance(imgs, list) else [imgs]:
+                    add(i.get("url") if isinstance(i, dict) else i)
+
+    for u in page.eval_on_selector_all('meta[property="og:image"]', "els => els.map(e => e.content)"):
+        add(u)
+
+    for u in page.eval_on_selector_all(
+        '[class*="product-intro"] img',
+        "els => els.map(e => e.currentSrc || e.src || e.getAttribute('data-src') || '')",
+    ):
+        add(u)
+    return urls
 
 
 def fetch_product(url: str):
-    """Open the page in a headless browser and return (title, image_urls)."""
+    """Open the product page in a headless browser and return (title, image_urls).
+    Raises ProductNotFound if SHEIN does not show the product page."""
     from playwright.sync_api import sync_playwright
 
+    gid = goods_id(url)
+    queue, seen = [url], set()
     with sync_playwright() as p:
         launch = {"headless": True}
         if PROXY:
             launch["proxy"] = {"server": PROXY}
         browser = p.chromium.launch(**launch)
-        ctx = browser.new_context(user_agent=UA, viewport={"width": 1280, "height": 900})
+        ctx = browser.new_context(user_agent=UA, locale="en-US",
+                                  viewport={"width": 1280, "height": 900})
+        ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
         page = ctx.new_page()
-        page.goto(url, wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_timeout(6000)  # let the gallery data load
-        title = page.title()
-        html = page.content()
-        browser.close()
+        try:
+            while queue:
+                u = queue.pop(0)
+                if u in seen:
+                    continue
+                seen.add(u)
+                try:
+                    page.goto(u, wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(6000)
+                except Exception as e:
+                    log.warning("Could not open %s: %s", u, e.__class__.__name__)
+                    continue
 
-    urls = extract_image_urls(html)
-    log.info("Found %d images", len(urls))
-    return title, urls[:MAX_IMAGES]
+                final, title = page.url, page.title()
+                gid = gid or goods_id(final)
+                log.info("Opened %s -> %s | title: %s", u, final, title)
+
+                if gid and f"p-{gid}" in final:
+                    imgs = gallery_images(page)
+                    log.info("Product images found: %d", len(imgs))
+                    if imgs:
+                        return title, imgs[:MAX_IMAGES]
+                else:
+                    log.info("Not a product page (redirected or blocked)")
+
+                if gid:
+                    queue += [f"https://{h}/item-p-{gid}.html" for h in ALT_HOSTS]
+        finally:
+            browser.close()
+    raise ProductNotFound()
 
 
 def download(url: str) -> Image.Image:
@@ -184,7 +251,11 @@ def process_link(url: str, seg: Segmenter):
     files, notes = [], []
     for i, u in enumerate(urls, 1):
         try:
-            out, note = clean_image(download(u), seg)
+            img = download(u)
+            if min(img.size) < MIN_SIDE:
+                notes.append(f"Image {i}: too small, skipped")
+                continue
+            out, note = clean_image(img, seg)
             notes.append(f"Image {i}: {note}")
             if out is not None:
                 files.append((f"item_{i}.jpg", to_jpeg(out)))
@@ -231,6 +302,9 @@ def handle_message(msg, sender: str, seg: Segmenter):
             title, files, notes = process_link(link, seg)
             all_files += [(f"p{n}_{name}", data) for name, data in files]
             lines += [f"Product {n}: {title}", link, *notes, ""]
+        except ProductNotFound:
+            lines += [f"Product {n}: SHEIN did not show the product page to the agent "
+                      "(probably blocked or redirected). No images were sent.", link, ""]
         except Exception as e:
             log.exception("Link %d failed", n)
             lines += [f"Product {n}: could not load the page ({e.__class__.__name__})", link, ""]
