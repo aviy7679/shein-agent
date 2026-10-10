@@ -24,6 +24,7 @@ import re
 import smtplib
 import sys
 import time
+from urllib.parse import urlparse
 from email.header import decode_header, make_header
 from email.message import EmailMessage
 from email.utils import parseaddr
@@ -124,6 +125,9 @@ def clean_image(img: Image.Image, seg: Segmenter):
 
 # ---------------------------------------------------------------- SHEIN fetching
 LINK_RE = re.compile(r"https?://[^\s<>\"']*shein[^\s<>\"']*", re.I)
+IMG_URL_RE = re.compile(
+    r"https?://[^\s<>\"']*(?:ltwebstatic|shein)[^\s<>\"']*?\.(?:jpe?g|png|webp)", re.I
+)
 GOODS_ID_RE = re.compile(r"-p-(\d+)", re.I)
 SIZE_SUFFIX_RE = re.compile(r"(_thumbnail)?_\d+x\d*(?=\.(?:jpg|jpeg|png|webp)$)", re.I)
 ALT_HOSTS = ["us.shein.com", "www.shein.com"]   # tried if the original link fails
@@ -217,7 +221,7 @@ def fetch_product(url: str):
                 gid = gid or goods_id(final)
                 log.info("Opened %s -> %s | title: %s", u, final, title)
 
-                if gid and f"p-{gid}" in final:
+                if gid and f"p-{gid}" in urlparse(final).path:
                     imgs = gallery_images(page)
                     log.info("Product images found: %d", len(imgs))
                     if imgs:
@@ -248,6 +252,12 @@ def to_jpeg(img: Image.Image) -> bytes:
 def process_link(url: str, seg: Segmenter):
     """Return (title, [(filename, jpeg_bytes)], notes)."""
     title, urls = fetch_product(url)
+    files, notes = process_images(urls, seg)
+    return title, files, notes
+
+
+def process_images(urls, seg: Segmenter):
+    """Download, clean and return ([(filename, jpeg_bytes)], notes)."""
     files, notes = [], []
     for i, u in enumerate(urls, 1):
         try:
@@ -262,7 +272,7 @@ def process_link(url: str, seg: Segmenter):
         except Exception as e:
             log.warning("Image %d failed: %s", i, e)
             notes.append(f"Image {i}: failed ({e.__class__.__name__})")
-    return title, files, notes
+    return files, notes
 
 
 # ---------------------------------------------------------------- email
@@ -291,9 +301,21 @@ def send_reply(to: str, subject: str, body: str, files):
 
 def handle_message(msg, sender: str, seg: Segmenter):
     subject = str(make_header(decode_header(msg.get("Subject", ""))))
-    links = list(dict.fromkeys(LINK_RE.findall(message_text(msg))))[:MAX_LINKS]
+    text = message_text(msg)
+
+    # Preferred route: image addresses copied with the bookmarklet
+    img_urls = list(dict.fromkeys(normalize(u) for u in IMG_URL_RE.findall(text)))[:MAX_IMAGES]
+    if img_urls:
+        files, notes = process_images(img_urls, seg)
+        body = "\n".join(notes) or "No images were produced."
+        send_reply(sender, subject, body, files)
+        log.info("Replied with %d images (from image list)", len(files))
+        return
+
+    links = [l for l in dict.fromkeys(LINK_RE.findall(text))
+             if not IMG_URL_RE.fullmatch(l)][:MAX_LINKS]
     if not links:
-        send_reply(sender, subject, "No SHEIN link was found in your message.", [])
+        send_reply(sender, subject, "No SHEIN link or image addresses were found in your message.", [])
         return
 
     all_files, lines = [], []
@@ -304,7 +326,8 @@ def handle_message(msg, sender: str, seg: Segmenter):
             lines += [f"Product {n}: {title}", link, *notes, ""]
         except ProductNotFound:
             lines += [f"Product {n}: SHEIN did not show the product page to the agent "
-                      "(probably blocked or redirected). No images were sent.", link, ""]
+                      "(it asked for a CAPTCHA). Use the bookmarklet on the product page "
+                      "and send the copied text instead.", link, ""]
         except Exception as e:
             log.exception("Link %d failed", n)
             lines += [f"Product {n}: could not load the page ({e.__class__.__name__})", link, ""]
