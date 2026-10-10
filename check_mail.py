@@ -12,11 +12,15 @@ has_mail = False
 with imaplib.IMAP4_SSL(os.getenv("IMAP_HOST", "imap.gmail.com")) as M:
     M.login(user, password)
     M.select("INBOX", readonly=True)
-    for s in senders:
-        _, data = M.search(None, "UNSEEN", "FROM", f'"{s}"')
-        if data[0].split():
-            has_mail = True
-            break
+    if "*" in senders:                      # accept mail from anyone
+        _, data = M.search(None, "UNSEEN")
+        has_mail = bool(data[0].split())
+    else:
+        for s in senders:
+            _, data = M.search(None, "UNSEEN", "FROM", f'"{s}"')
+            if data[0].split():
+                has_mail = True
+                break
 
 line = f"has_mail={'true' if has_mail else 'false'}"
 print(line)
