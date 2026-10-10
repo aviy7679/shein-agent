@@ -45,6 +45,15 @@ EMAIL_PASS = os.getenv("EMAIL_PASS", "")
 ALLOWED_SENDERS = {
     s.strip().lower() for s in os.getenv("ALLOWED_SENDERS", "").split(",") if s.strip()
 }
+_SENDER_LIST = [s.strip() for s in os.getenv("ALLOWED_SENDERS", "").split(",") if s.strip()]
+# where results go when the run is started by the one-click bookmarklet
+_REAL = [x for x in _SENDER_LIST if x != "*"]
+RECIPIENT = os.getenv("RECIPIENT") or (_REAL[0] if _REAL else "")
+ALLOW_ALL = "*" in ALLOWED_SENDERS   # ALLOWED_SENDERS=* accepts everyone
+
+
+def is_allowed(addr: str) -> bool:
+    return ALLOW_ALL or (addr or "").strip().lower() in ALLOWED_SENDERS
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "60"))
 MAX_IMAGES = int(os.getenv("MAX_IMAGES", "8"))       # images per product
 MAX_LINKS = int(os.getenv("MAX_LINKS", "3"))         # products per email
@@ -347,7 +356,7 @@ def poll_once(seg: Segmenter):
             _, msg_data = M.fetch(num, "(RFC822)")  # also marks the message as read
             msg = email.message_from_bytes(msg_data[0][1])
             sender = parseaddr(msg.get("From", ""))[1].lower()
-            if sender not in ALLOWED_SENDERS:
+            if not is_allowed(sender):
                 log.info("Ignoring mail from a non-allowed sender")
                 continue
             try:
@@ -359,6 +368,21 @@ def poll_once(seg: Segmenter):
 def check_config():
     if not (EMAIL_USER and EMAIL_PASS and ALLOWED_SENDERS):
         sys.exit("Missing EMAIL_USER / EMAIL_PASS / ALLOWED_SENDERS")
+
+
+def run_urls(text: str, to: str = ""):
+    """Process image addresses sent directly by the one-click bookmarklet."""
+    check_config()
+    to = (to or "").strip() or RECIPIENT
+    if not to or not is_allowed(to):
+        sys.exit("Recipient is missing or not in ALLOWED_SENDERS")
+    urls = list(dict.fromkeys(normalize(u) for u in IMG_URL_RE.findall(text)))[:MAX_IMAGES]
+    if not urls:
+        sys.exit("No image addresses received")
+    files, notes = process_images(urls, Segmenter())
+    body = "\n".join(notes) or "No images were produced."
+    send_reply(to, "SHEIN", body, files)
+    log.info("Sent %d images", len(files))
 
 
 def run_loop():
@@ -376,12 +400,16 @@ def run_loop():
 # ---------------------------------------------------------------- CLI
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--urls", metavar="TEXT", help="image addresses (one-click mode)")
+    ap.add_argument("--to", default="", help="recipient for --urls (must be allowed)")
     ap.add_argument("--once", action="store_true", help="check mail one time and exit")
     ap.add_argument("--test", metavar="URL", help="process one SHEIN link and save to ./out")
     ap.add_argument("--image", metavar="FILE", help="process one local image and save to ./out")
     args = ap.parse_args()
 
-    if args.once:
+    if args.urls:
+        run_urls(args.urls, args.to)
+    elif args.once:
         check_config()
         poll_once(Segmenter())
     elif args.test or args.image:
