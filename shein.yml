@@ -1,0 +1,50 @@
+name: SHEIN agent
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"   # every 30 minutes
+  workflow_dispatch:          # "Run workflow" button for an immediate run
+
+concurrency:
+  group: shein-agent
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      EMAIL_USER: ${{ secrets.EMAIL_USER }}
+      EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
+      ALLOWED_SENDERS: ${{ secrets.ALLOWED_SENDERS }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for new mail
+        id: check
+        run: python3 check_mail.py
+
+      - uses: actions/setup-python@v5
+        if: steps.check.outputs.has_mail == 'true'
+        with:
+          python-version: "3.11"
+
+      - uses: actions/cache@v4
+        if: steps.check.outputs.has_mail == 'true'
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/huggingface
+            ~/.cache/ms-playwright
+          key: shein-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: Install
+        if: steps.check.outputs.has_mail == 'true'
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Process mail
+        if: steps.check.outputs.has_mail == 'true'
+        run: python shein_agent.py --once
