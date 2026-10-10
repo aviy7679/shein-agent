@@ -2,8 +2,17 @@ name: SHEIN agent
 
 on:
   schedule:
-    - cron: "*/30 * * * *"   # every 30 minutes
-  workflow_dispatch:          # "Run workflow" button for an immediate run
+    - cron: "*/30 * * * *"   # every 30 minutes (email route)
+  workflow_dispatch:          # started by the one-click bookmarklet or the "Run workflow" button
+    inputs:
+      images:
+        description: "Image addresses (optional)"
+        required: false
+        default: ""
+      to:
+        description: "Send results to (optional, must be allowed)"
+        required: false
+        default: ""
 
 concurrency:
   group: shein-agent
@@ -11,18 +20,25 @@ concurrency:
 
 jobs:
   run:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       EMAIL_USER: ${{ secrets.EMAIL_USER }}
       EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
       ALLOWED_SENDERS: ${{ secrets.ALLOWED_SENDERS }}
+      IMAGES: ${{ inputs.images }}
+      TO: ${{ inputs.to }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check for new mail
+      - name: Check for work
         id: check
-        run: python3 check_mail.py
+        run: |
+          if [ -n "$IMAGES" ]; then
+            echo "has_mail=true" >> "$GITHUB_OUTPUT"
+          else
+            python3 check_mail.py
+          fi
 
       - uses: actions/setup-python@v5
         if: steps.check.outputs.has_mail == 'true'
@@ -43,8 +59,13 @@ jobs:
         run: |
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt
-          python -m playwright install --with-deps chromium
+          if [ -z "$IMAGES" ]; then python -m playwright install --with-deps chromium; fi
 
-      - name: Process mail
+      - name: Process
         if: steps.check.outputs.has_mail == 'true'
-        run: python shein_agent.py --once
+        run: |
+          if [ -n "$IMAGES" ]; then
+            python shein_agent.py --urls "$IMAGES" --to "$TO"
+          else
+            python shein_agent.py --once
+          fi
