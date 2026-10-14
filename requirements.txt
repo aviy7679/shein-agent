@@ -1,7 +1,1 @@
-requests
-pillow
-numpy
-python-dotenv
-playwright
 transformers
-torch
