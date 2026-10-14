@@ -28,6 +28,8 @@ jobs:
       ALLOWED_SENDERS: ${{ secrets.ALLOWED_SENDERS }}
       IMAGES: ${{ inputs.images }}
       TO: ${{ inputs.to }}
+      # "false" = send the original photos (fast). "true" = cut out the garment only.
+      CUT_GARMENT: "false"
     steps:
       - uses: actions/checkout@v4
 
@@ -52,13 +54,16 @@ jobs:
             ~/.cache/pip
             ~/.cache/huggingface
             ~/.cache/ms-playwright
-          key: shein-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+          key: shein-${{ runner.os }}-${{ hashFiles('requirements*.txt') }}
 
       - name: Install
         if: steps.check.outputs.has_mail == 'true'
         run: |
-          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt
+          if [ "$CUT_GARMENT" = "true" ]; then
+            pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+            pip install -r requirements-cut.txt
+          fi
           if [ -z "$IMAGES" ]; then python -m playwright install --with-deps chromium; fi
 
       - name: Process
