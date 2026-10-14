@@ -54,6 +54,8 @@ ALLOW_ALL = "*" in ALLOWED_SENDERS   # ALLOWED_SENDERS=* accepts everyone
 
 def is_allowed(addr: str) -> bool:
     return ALLOW_ALL or (addr or "").strip().lower() in ALLOWED_SENDERS
+# false = send the original photos as they are (faster, no AI model needed)
+CUT_GARMENT = os.getenv("CUT_GARMENT", "true").strip().lower() not in ("0", "false", "no")
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "60"))
 MAX_IMAGES = int(os.getenv("MAX_IMAGES", "8"))       # images per product
 MAX_LINKS = int(os.getenv("MAX_LINKS", "3"))         # products per email
@@ -97,6 +99,10 @@ class Segmenter:
             logits, size=img.size[::-1], mode="bilinear", align_corners=False
         )
         return up.argmax(dim=1)[0].cpu().numpy()
+
+
+def get_segmenter():
+    return Segmenter() if CUT_GARMENT else None
 
 
 def clean_image(img: Image.Image, seg: Segmenter):
@@ -258,6 +264,21 @@ def to_jpeg(img: Image.Image) -> bytes:
     return buf.getvalue()
 
 
+def product_link(text: str) -> str:
+    links = [l for l in LINK_RE.findall(text) if not IMG_URL_RE.fullmatch(l)]
+    return links[0] if links else ""
+
+
+def product_name(url: str) -> str:
+    last = urlparse(url).path.rsplit("/", 1)[-1]
+    name = re.sub(r"-p-\d+.*$", "", last).replace("-", " ").strip()
+    return name[:90] or "SHEIN"
+
+
+def product_header(link: str) -> str:
+    return f"Product: {product_name(link)}\n{link}\n\n" if link else ""
+
+
 def process_link(url: str, seg: Segmenter):
     """Return (title, [(filename, jpeg_bytes)], notes)."""
     title, urls = fetch_product(url)
@@ -274,7 +295,11 @@ def process_images(urls, seg: Segmenter):
             if min(img.size) < MIN_SIDE:
                 notes.append(f"Image {i}: too small, skipped")
                 continue
-            out, note = clean_image(img, seg)
+            if seg is None:
+                out, note = img.convert("RGB"), "original photo"
+                out.thumbnail((MAX_SIDE, MAX_SIDE))
+            else:
+                out, note = clean_image(img, seg)
             notes.append(f"Image {i}: {note}")
             if out is not None:
                 files.append((f"item_{i}.jpg", to_jpeg(out)))
@@ -295,11 +320,11 @@ def message_text(msg) -> str:
     return "\n".join(parts)
 
 
-def send_reply(to: str, subject: str, body: str, files):
+def send_reply(to: str, subject: str, body: str, files, prefix: str = "Re: "):
     msg = EmailMessage()
     msg["From"] = EMAIL_USER
     msg["To"] = to
-    msg["Subject"] = "Re: " + (subject or "SHEIN")
+    msg["Subject"] = prefix + (subject or "SHEIN")
     msg.set_content(body)
     for name, data in files:
         msg.add_attachment(data, maintype="image", subtype="jpeg", filename=name)
@@ -316,7 +341,7 @@ def handle_message(msg, sender: str, seg: Segmenter):
     img_urls = list(dict.fromkeys(normalize(u) for u in IMG_URL_RE.findall(text)))[:MAX_IMAGES]
     if img_urls:
         files, notes = process_images(img_urls, seg)
-        body = "\n".join(notes) or "No images were produced."
+        body = product_header(product_link(text)) + ("\n".join(notes) or "No images were produced.")
         send_reply(sender, subject, body, files)
         log.info("Replied with %d images (from image list)", len(files))
         return
@@ -379,15 +404,16 @@ def run_urls(text: str, to: str = ""):
     urls = list(dict.fromkeys(normalize(u) for u in IMG_URL_RE.findall(text)))[:MAX_IMAGES]
     if not urls:
         sys.exit("No image addresses received")
-    files, notes = process_images(urls, Segmenter())
-    body = "\n".join(notes) or "No images were produced."
-    send_reply(to, "SHEIN", body, files)
+    files, notes = process_images(urls, get_segmenter())
+    link = product_link(text)
+    body = product_header(link) + ("\n".join(notes) or "No images were produced.")
+    send_reply(to, product_name(link) if link else "SHEIN", body, files, prefix="SHEIN: ")
     log.info("Sent %d images", len(files))
 
 
 def run_loop():
     check_config()
-    seg = Segmenter()
+    seg = get_segmenter()
     log.info("Agent running. Checking mail every %ds", POLL_SECONDS)
     while True:
         try:
@@ -411,10 +437,10 @@ def main():
         run_urls(args.urls, args.to)
     elif args.once:
         check_config()
-        poll_once(Segmenter())
+        poll_once(get_segmenter())
     elif args.test or args.image:
         os.makedirs("out", exist_ok=True)
-        seg = Segmenter()
+        seg = get_segmenter()
         if args.image:
             out, note = clean_image(Image.open(args.image), seg)
             print(note)
