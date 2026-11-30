@@ -32,20 +32,28 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
+        id: py
         with:
           python-version: "3.11"
-          cache: pip
 
-      # Keeps the AI model between runs, so it is not downloaded every time
+      # Keeps the installed libraries AND the AI model between runs.
+      # Change "v1" to "v2" to force a fresh install.
       - uses: actions/cache@v4
+        id: env-cache
         with:
-          path: ~/.cache/huggingface
-          key: hf-segformer-clothes
+          path: |
+            ~/venv
+            ~/.cache/huggingface
+          key: env-v1-${{ runner.os }}-py${{ steps.py.outputs.python-version }}
 
-      - name: Install
+      - name: Install (only when not cached)
+        if: steps.env-cache.outputs.cache-hit != 'true'
         run: |
-          pip install requests pillow numpy python-dotenv transformers
-          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          python -m venv ~/venv
+          ~/venv/bin/pip install --no-cache-dir requests pillow numpy python-dotenv transformers
+          ~/venv/bin/pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          # download the model now, so it is saved in the cache too
+          ~/venv/bin/python -c "from transformers import AutoModelForSemanticSegmentation, SegformerImageProcessor as P; m='mattmdjaga/segformer_b2_clothes'; P.from_pretrained(m); AutoModelForSemanticSegmentation.from_pretrained(m)"
 
       - name: Process
         env:
@@ -56,4 +64,5 @@ jobs:
           TO: ${{ inputs.to }}
           CUT_GARMENT: "true"   # "false" = send the original photos instead
           ERODE_PX: "3"         # raise to 4-6 if skin edges remain around the garment
-        run: python shein_agent.py --urls "$IMAGES" --to "$TO"
+          HF_HUB_OFFLINE: ${{ steps.env-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+        run: ~/venv/bin/python shein_agent.py --urls "$IMAGES" --to "$TO"
