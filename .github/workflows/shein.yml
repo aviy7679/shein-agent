@@ -1,27 +1,22 @@
 name: SHEIN agent
 
+# Runs ONLY when the bookmarklet (or the "Run workflow" button) starts it.
+# No schedule, so no minutes are used while nobody is clicking.
 on:
-  schedule:
-    - cron: "*/30 * * * *"   # every 30 minutes (email route)
-  workflow_dispatch:          # started by the one-click bookmarklet or the "Run workflow" button
+  workflow_dispatch:
     inputs:
       images:
-        description: "Image addresses (optional)"
-        required: false
-        default: ""
+        description: "Product link + image addresses"
+        required: true
       to:
-        description: "Send results to (optional, must be allowed)"
+        description: "Send results to (must be in ALLOWED_SENDERS)"
         required: false
         default: ""
-
-concurrency:
-  group: shein-agent
-  cancel-in-progress: false
 
 jobs:
   run:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 10
     env:
       EMAIL_USER: ${{ secrets.EMAIL_USER }}
       EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
@@ -33,44 +28,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check for work
-        id: check
-        run: |
-          if [ -n "$IMAGES" ]; then
-            echo "has_mail=true" >> "$GITHUB_OUTPUT"
-          else
-            python3 check_mail.py
-          fi
-
       - uses: actions/setup-python@v5
-        if: steps.check.outputs.has_mail == 'true'
         with:
           python-version: "3.11"
-
-      - uses: actions/cache@v4
-        if: steps.check.outputs.has_mail == 'true'
-        with:
-          path: |
-            ~/.cache/pip
-            ~/.cache/huggingface
-            ~/.cache/ms-playwright
-          key: shein-${{ runner.os }}-${{ hashFiles('requirements*.txt') }}
+          cache: pip
 
       - name: Install
-        if: steps.check.outputs.has_mail == 'true'
         run: |
-          pip install -r requirements.txt
+          pip install requests pillow numpy python-dotenv
           if [ "$CUT_GARMENT" = "true" ]; then
             pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
             pip install -r requirements-cut.txt
           fi
-          if [ -z "$IMAGES" ]; then python -m playwright install --with-deps chromium; fi
 
       - name: Process
-        if: steps.check.outputs.has_mail == 'true'
-        run: |
-          if [ -n "$IMAGES" ]; then
-            python shein_agent.py --urls "$IMAGES" --to "$TO"
-          else
-            python shein_agent.py --once
-          fi
+        run: python shein_agent.py --urls "$IMAGES" --to "$TO"
