@@ -1,7 +1,6 @@
 name: SHEIN agent
 
 # Runs ONLY when the bookmarklet (or the "Run workflow" button) starts it.
-# No schedule, so no minutes are used while nobody is clicking.
 on:
   workflow_dispatch:
     inputs:
@@ -16,16 +15,20 @@ on:
 jobs:
   run:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    env:
-      EMAIL_USER: ${{ secrets.EMAIL_USER }}
-      EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
-      ALLOWED_SENDERS: ${{ secrets.ALLOWED_SENDERS }}
-      IMAGES: ${{ inputs.images }}
-      TO: ${{ inputs.to }}
-      # "false" = send the original photos (fast). "true" = cut out the garment only.
-      CUT_GARMENT: "false"
+    timeout-minutes: 15
     steps:
+      # Public repo: hide the email address and product links from the public log
+      - name: Hide request details from the log
+        env:
+          IMAGES: ${{ inputs.images }}
+          TO: ${{ inputs.to }}
+        run: |
+          [ -n "$TO" ] && echo "::add-mask::$TO"
+          printf '%s\n' "$IMAGES" | while IFS= read -r line; do
+            [ -n "$line" ] && echo "::add-mask::$line"
+          done
+          true
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -33,13 +36,24 @@ jobs:
           python-version: "3.11"
           cache: pip
 
+      # Keeps the AI model between runs, so it is not downloaded every time
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-segformer-clothes
+
       - name: Install
         run: |
-          pip install requests pillow numpy python-dotenv
-          if [ "$CUT_GARMENT" = "true" ]; then
-            pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-            pip install -r requirements-cut.txt
-          fi
+          pip install requests pillow numpy python-dotenv transformers
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 
       - name: Process
+        env:
+          EMAIL_USER: ${{ secrets.EMAIL_USER }}
+          EMAIL_PASS: ${{ secrets.EMAIL_PASS }}
+          ALLOWED_SENDERS: ${{ secrets.ALLOWED_SENDERS }}
+          IMAGES: ${{ inputs.images }}
+          TO: ${{ inputs.to }}
+          CUT_GARMENT: "true"   # "false" = send the original photos instead
+          ERODE_PX: "3"         # raise to 4-6 if skin edges remain around the garment
         run: python shein_agent.py --urls "$IMAGES" --to "$TO"
