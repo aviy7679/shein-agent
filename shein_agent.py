@@ -42,10 +42,16 @@ SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "465"))
 EMAIL_USER = os.getenv("EMAIL_USER", "")
 EMAIL_PASS = os.getenv("EMAIL_PASS", "")
-ALLOWED_SENDERS = {
-    s.strip().lower() for s in os.getenv("ALLOWED_SENDERS", "").split(",") if s.strip()
-}
-_SENDER_LIST = [s.strip() for s in os.getenv("ALLOWED_SENDERS", "").split(",") if s.strip()]
+def _clean_addr(a: str) -> str:
+    """Normalize an address: no spaces, quotes or <>, lower case."""
+    return (a or "").strip().strip("\"'<>").strip().lower()
+
+
+# Addresses may be separated by commas, semicolons, spaces or new lines
+_SENDER_LIST = [
+    c for c in (_clean_addr(x) for x in re.split(r"[,;\s]+", os.getenv("ALLOWED_SENDERS", ""))) if c
+]
+ALLOWED_SENDERS = set(_SENDER_LIST)
 # where results go when the run is started by the one-click bookmarklet
 _REAL = [x for x in _SENDER_LIST if x != "*"]
 RECIPIENT = os.getenv("RECIPIENT") or (_REAL[0] if _REAL else "")
@@ -53,7 +59,7 @@ ALLOW_ALL = "*" in ALLOWED_SENDERS   # ALLOWED_SENDERS=* accepts everyone
 
 
 def is_allowed(addr: str) -> bool:
-    return ALLOW_ALL or (addr or "").strip().lower() in ALLOWED_SENDERS
+    return ALLOW_ALL or _clean_addr(addr) in ALLOWED_SENDERS
 # false = send the original photos as they are (faster, no AI model needed)
 CUT_GARMENT = os.getenv("CUT_GARMENT", "true").strip().lower() not in ("0", "false", "no")
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "60"))
@@ -400,7 +406,8 @@ def run_urls(text: str, to: str = ""):
     check_config()
     to = (to or "").strip() or RECIPIENT
     if not to or not is_allowed(to):
-        sys.exit("Recipient is missing or not in ALLOWED_SENDERS")
+        sys.exit(f"Recipient is missing or not in ALLOWED_SENDERS "
+                 f"(the secret holds {len(_SENDER_LIST)} address(es); recipient given: {'yes' if to else 'no'})")
     urls = list(dict.fromkeys(normalize(u) for u in IMG_URL_RE.findall(text)))[:MAX_IMAGES]
     if not urls:
         sys.exit("No image addresses received")
